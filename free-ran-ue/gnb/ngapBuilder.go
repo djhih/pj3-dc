@@ -219,6 +219,28 @@ func getPduSessionResourceSetupResponseTransfer(dlTeid []byte, ranN3Ip string, q
 	return encodedTransferMessage, nil
 }
 
+// buildPduSessionResourceSetupResponseTransferWithDlTunnel builds the setup
+// response transfer of a PDU session whose DL tunnel is terminated on another
+// gNB (the secondary gNB in NR-DC): the DL QoS flow per TNL information is the
+// one returned by that gNB through Xn, so the UPF sends DL traffic to it.
+func buildPduSessionResourceSetupResponseTransferWithDlTunnel(qosFlowPerTNLInformationItem ie.QosFlowPerTNLInformationItem) ie.PDUSessionResourceSetupResponseTransfer {
+	return ie.PDUSessionResourceSetupResponseTransfer{
+		DLQosFlowPerTNLInformation: qosFlowPerTNLInformationItem.QosFlowPerTNLInformation,
+	}
+}
+
+func getPduSessionResourceSetupResponseTransferWithDlTunnel(qosFlowPerTNLInformationItem ie.QosFlowPerTNLInformationItem) ([]byte, error) {
+	if qosFlowPerTNLInformationItem.QosFlowPerTNLInformation == nil {
+		return nil, fmt.Errorf("missing qos flow per tnl information")
+	}
+	transferMessage := buildPduSessionResourceSetupResponseTransferWithDlTunnel(qosFlowPerTNLInformationItem)
+	encodedTransferMessage, err := ie.MarshalBinary(&transferMessage)
+	if err != nil {
+		return nil, fmt.Errorf("error marshal pdu session resource setup response transfer message: %v", err)
+	}
+	return encodedTransferMessage, nil
+}
+
 func buildPduSessionResourceSetupResponse(amfUeNgapId, ranUeNgapId, pduSessionId int64, pduSessionResourceSetupResponseTransferMessage []byte) *message.PDUSessionResourceSetupResponse {
 	transfer := aper.OctetString(pduSessionResourceSetupResponseTransferMessage)
 

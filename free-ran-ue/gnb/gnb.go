@@ -63,6 +63,7 @@ type Gnb struct {
 
 	ranControlPlanePort int
 	ranDataPlanePort    int
+	ranDataPlanePort2   int
 
 	n2Conn *sctp.SCTPConn
 	n3Conn *net.UDPConn
@@ -80,6 +81,7 @@ type Gnb struct {
 
 	ranControlPlaneListener *net.Listener
 	ranDataPlaneServer      *net.UDPConn
+	ranDataPlaneServer2     *net.UDPConn // second PDU session (single RAN mode)
 	xnListener              *net.Listener
 
 	ranUeConns            sync.Map // ranUeId -> *RanUe
@@ -87,6 +89,7 @@ type Gnb struct {
 	dlTeidToUe            sync.Map // dlTeid -> *(Ran/Xn)Ue
 	addressToUe           sync.Map // UDP address -> *(Ran/Xn)Ue
 	imsiTodlTeidAndUeType sync.Map // imsi -> dlTeidAndUeType
+	imsiToPduSession2     sync.Map // imsi -> *RanUePduSession2, until its initial packet arrives
 
 	gtpChannel chan []byte
 
@@ -156,6 +159,7 @@ func NewGnb(config *model.GnbConfig, gnbLogger *logger.GnbLogger) *Gnb {
 		ranN3Port:           config.Gnb.RanN3Port,
 		ranControlPlanePort: config.Gnb.RanControlPlanePort,
 		ranDataPlanePort:    config.Gnb.RanDataPlanePort,
+		ranDataPlanePort2:   config.Gnb.RanDataPlanePort2,
 
 		gnbId:   gnbId,
 		gnbName: config.Gnb.GnbName,
@@ -271,9 +275,34 @@ func (g *Gnb) Start(ctx context.Context) error {
 		return err
 	}
 
+	if err := g.startRanDataPlaneServer2(); err != nil {
+		g.RanLog.Errorf("Error starting ran data plane server 2: %v", err)
+		if err := g.ranDataPlaneServer.Close(); err != nil {
+			g.RanLog.Errorf("Error closing ran data plane server: %v", err)
+		}
+		if err := (*g.ranControlPlaneListener).Close(); err != nil {
+			g.RanLog.Errorf("Error closing ran control plane listener: %v", err)
+		}
+		if g.xnInterface.enable {
+			if err := (*g.xnListener).Close(); err != nil {
+				g.XnLog.Errorf("Error closing XN listener: %v", err)
+			}
+		}
+		if err := g.n3Conn.Close(); err != nil {
+			g.GtpLog.Errorf("Error closing N3 connection: %v", err)
+		}
+		if err := g.n2Conn.Close(); err != nil {
+			g.SctpLog.Errorf("Error closing N2 connection: %v", err)
+		}
+		return err
+	}
+
 	g.startGtpProcessor(ctx)
 
-	go g.startDataPlaneProcessor()
+	go g.startDataPlaneProcessor(g.ranDataPlaneServer, g.handleUeDataPlaneInitialPacket)
+	if g.ranDataPlaneServer2 != nil {
+		go g.startDataPlaneProcessor(g.ranDataPlaneServer2, g.handleUeDataPlaneInitialPacket2)
+	}
 
 	go func() {
 		if !g.xnInterface.enable {
@@ -305,10 +334,9 @@ func (g *Gnb) Start(ctx context.Context) error {
 				continue
 			}
 			g.RanLog.Infof("New UE connection accepted from: %v", conn.RemoteAddr())
+			// with staticNrdc, the second PDU session of this UE will be put
+			// on the secondary gNB (see pduSessionResourceSetupProcessor)
 			ranUe := NewRanUe(conn, g.ranUeNgapIdGenerator)
-			if g.staticNrdc {
-				ranUe.ActivateNrdc()
-			}
 
 			g.ranUeConns.Store(ranUe.GetRanUeId(), ranUe)
 			go g.handleRanConnection(ctx, ranUe)
@@ -332,6 +360,13 @@ func (g *Gnb) Stop() {
 	}
 	g.RanLog.Debugln("ran data plane listener stopped")
 	g.RanLog.Tracef("ran data plane listener stopped at %s:%d", g.ranDataPlaneIp, g.ranDataPlanePort)
+
+	if g.ranDataPlaneServer2 != nil {
+		if err := g.ranDataPlaneServer2.Close(); err != nil {
+			g.RanLog.Errorf("Error stopping ran data plane listener 2: %v", err)
+		}
+		g.RanLog.Debugln("ran data plane listener 2 stopped")
+	}
 
 	if err := (*g.ranControlPlaneListener).Close(); err != nil {
 		g.RanLog.Errorf("Error stopping gNB: %v", err)
@@ -502,8 +537,14 @@ func (g *Gnb) setupN1(ranUe *RanUe) error {
 		return fmt.Errorf("error process ue initialization: %v", err)
 	}
 
-	// pdu session establishment
+	// first pdu session establishment, always anchored on this gNB
 	ranUe.SetDlTeid(g.teidGenerator.AllocateTeid())
+	if err := g.processUePduSessionEstablishment(ranUe); err != nil {
+		return err
+	}
+
+	// second pdu session establishment, anchored on this gNB or, with
+	// staticNrdc, on the secondary gNB (decided by the NGAP dispatcher)
 	if err := g.processUePduSessionEstablishment(ranUe); err != nil {
 		return err
 	}
@@ -540,7 +581,7 @@ func (g *Gnb) startGtpProcessor(ctx context.Context) {
 	go forwardGtpPacketToN3Conn(ctx, g.n3Conn, g.gtpChannel, g.GnbLogger)
 	g.GtpLog.Debugln("Forward GTP packet to N3 connection started")
 
-	go receiveGtpPacketFromN3Conn(ctx, g.n3Conn, g.ranDataPlaneServer, g.GnbLogger, &g.dlTeidToUe)
+	go receiveGtpPacketFromN3Conn(ctx, g.n3Conn, g.ranDataPlaneServer, g.ranDataPlaneServer2, g.GnbLogger, &g.dlTeidToUe)
 	g.GtpLog.Debugln("Receive GTP packet from N3 connection started")
 
 	g.GtpLog.Infoln("GTP processor started")
@@ -597,12 +638,44 @@ func (g *Gnb) startRanDataPlaneServer() error {
 	return nil
 }
 
+// startRanDataPlaneServer2 opens the UDP server for the UE's second PDU
+// session (same IP as the first one, different port). It is skipped when
+// ranDataPlanePort2 is not configured.
+func (g *Gnb) startRanDataPlaneServer2() error {
+	if g.ranDataPlanePort2 == 0 {
+		g.RanLog.Warnln("ranDataPlanePort2 not set, second PDU session can not be anchored on this gNB")
+		return nil
+	}
+
+	g.RanLog.Infoln("Starting RAN data plane server 2")
+
+	conn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP(g.ranDataPlaneIp), Port: g.ranDataPlanePort2})
+	if err != nil {
+		return err
+	}
+	g.ranDataPlaneServer2 = conn
+
+	g.RanLog.Infoln("====== RAN Data Plane 2 Info =======")
+	g.RanLog.Infof("RAN Data Plane 2 access address: %s:%d", g.ranDataPlaneIp, g.ranDataPlanePort2)
+	g.RanLog.Infoln("====================================")
+
+	g.RanLog.Infoln("RAN data plane server 2 started")
+	return nil
+}
+
 func (g *Gnb) handleRanConnection(ctx context.Context, ranUe *RanUe) {
 	defer func() {
 		if err := ranUe.GetN1Conn().Close(); err != nil {
 			g.RanLog.Errorf("Error closing UE connection: %v", err)
 		}
 		g.RanLog.Infof("Closed UE connection from: %v", ranUe.GetN1Conn().RemoteAddr())
+		if pduSession2 := ranUe.GetPduSession2(); pduSession2 != nil {
+			g.dlTeidToUe.Delete(hex.EncodeToString(pduSession2.GetDlTeid()))
+			g.imsiToPduSession2.Delete(ranUe.GetMobileIdentityIMSI())
+			if address := pduSession2.GetDataPlaneAddress(); address != nil {
+				g.addressToUe.Delete(address.String())
+			}
+		}
 		ranUe.Release(g.ranUeNgapIdGenerator, g.teidGenerator)
 		g.ranUeConns.Delete(ranUe.GetRanUeId())
 	}()
@@ -620,10 +693,10 @@ func (g *Gnb) handleRanConnection(ctx context.Context, ranUe *RanUe) {
 	g.RanLog.Infof("UE %s N1 released", ranUe.GetMobileIdentityIMSI())
 }
 
-func (g *Gnb) startDataPlaneProcessor() {
+func (g *Gnb) startDataPlaneProcessor(server *net.UDPConn, handleInitialPacket func(*net.UDPAddr, string)) {
 	buffer := make([]byte, 4096)
 	for {
-		n, ueAddress, err := g.ranDataPlaneServer.ReadFromUDP(buffer)
+		n, ueAddress, err := server.ReadFromUDP(buffer)
 		if err != nil {
 			if errors.Is(err, net.ErrClosed) {
 				g.RanLog.Infoln("RAN data plane server closed")
@@ -638,7 +711,7 @@ func (g *Gnb) startDataPlaneProcessor() {
 		tmp := make([]byte, n)
 		copy(tmp, buffer[:n])
 		if n > len(constant.UE_DATA_PLANE_INITIAL_PACKET) && string(tmp[:len(constant.UE_DATA_PLANE_INITIAL_PACKET)]) == constant.UE_DATA_PLANE_INITIAL_PACKET {
-			go g.handleUeDataPlaneInitialPacket(ueAddress, string(tmp[len(constant.UE_DATA_PLANE_INITIAL_PACKET)+1:n]))
+			go handleInitialPacket(ueAddress, string(tmp[len(constant.UE_DATA_PLANE_INITIAL_PACKET)+1:n]))
 		} else {
 			go g.handleUeDataPlanePacket(ueAddress, tmp)
 		}
@@ -681,6 +754,30 @@ func (g *Gnb) handleUeDataPlaneInitialPacket(ueAddress *net.UDPAddr, imsi string
 	}
 }
 
+// handleUeDataPlaneInitialPacket2 binds the UE address seen on the second
+// data plane port to the UE's second PDU session.
+func (g *Gnb) handleUeDataPlaneInitialPacket2(ueAddress *net.UDPAddr, imsi string) {
+	var pduSession2 *RanUePduSession2
+	for try := 0; ; try += 1 {
+		value, exists := g.imsiToPduSession2.Load(imsi)
+		if exists {
+			pduSession2 = value.(*RanUePduSession2)
+			break
+		}
+		if try == 100 {
+			g.RanLog.Errorf("No PDU session 2 found for IMSI: %s", imsi)
+			return
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+
+	g.imsiToPduSession2.Delete(imsi)
+
+	pduSession2.SetDataPlaneAddress(ueAddress)
+	g.addressToUe.Store(ueAddress.String(), pduSession2)
+	g.RanLog.Infof("Set PDU session 2 data plane address %s for UE: %s", ueAddress.String(), imsi)
+}
+
 func (g *Gnb) handleUeDataPlanePacket(ueAddress *net.UDPAddr, buffer []byte) {
 	ue, exists := g.addressToUe.Load(ueAddress.String())
 	if !exists {
@@ -692,6 +789,8 @@ func (g *Gnb) handleUeDataPlanePacket(ueAddress *net.UDPAddr, buffer []byte) {
 	case *RanUe:
 		go formatGtpPacketAndWriteToGtpChannel(u.GetUlTeid(), buffer, g.gtpChannel, g.GnbLogger)
 	case *XnUe:
+		go formatGtpPacketAndWriteToGtpChannel(u.GetUlTeid(), buffer, g.gtpChannel, g.GnbLogger)
+	case *RanUePduSession2:
 		go formatGtpPacketAndWriteToGtpChannel(u.GetUlTeid(), buffer, g.gtpChannel, g.GnbLogger)
 	}
 }

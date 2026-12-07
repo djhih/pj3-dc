@@ -143,7 +143,12 @@ func xnPduSessionResourceSetupProcessor(g *Gnb, conn net.Conn, imsi string, msg 
 	g.xnUeConns.Store(xnUe, struct{}{})
 	g.XnLog.Debugf("Allocated DLTEID for XnUe: %s", hex.EncodeToString(xnUe.GetDlTeid()))
 
-	if pduSessionResourceSetupRequestTransfer.ProtocolIEs != nil {
+	// The whole PDU session (PDU session 2 with staticNrdc) is anchored on
+	// this secondary gNB, so its uplink uses the session's own UL NG-U
+	// tunnel. The additional UL tunnel is only a fallback for a split bearer.
+	if ulTeid := getUlTeidFromPduSessionResourceSetupRequestTransfer(&pduSessionResourceSetupRequestTransfer); ulTeid != nil {
+		xnUe.SetUlTeid(ulTeid)
+	} else if pduSessionResourceSetupRequestTransfer.ProtocolIEs != nil {
 		for _, item := range pduSessionResourceSetupRequestTransfer.ProtocolIEs.List {
 			if item.AdditionalULNGUUPTNLInformation == nil || len(item.AdditionalULNGUUPTNLInformation.List) == 0 {
 				continue
@@ -157,6 +162,7 @@ func xnPduSessionResourceSetupProcessor(g *Gnb, conn net.Conn, imsi string, msg 
 			}
 		}
 	}
+	g.XnLog.Infof("XnUe %s anchored on %s (%s), DL TEID %s, UL TEID %s", imsi, g.gnbName, g.ranN3Ip, hex.EncodeToString(xnUe.GetDlTeid()), hex.EncodeToString(xnUe.GetUlTeid()))
 
 	// DC QoS Flow per TNL Information
 	dcQosFlowPerTNLInformationItem := buildDCQosFlowPerTNLInformationItem(xnUe.GetDlTeid(), g.ranN3Ip)

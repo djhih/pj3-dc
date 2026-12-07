@@ -21,6 +21,9 @@ type GnbIE struct {
 
 	RanControlPlanePort int `yaml:"ranControlPlanePort" valid:"required"`
 	RanDataPlanePort    int `yaml:"ranDataPlanePort" valid:"required"`
+	// RanDataPlanePort2 is the UDP port serving the UE's second PDU session
+	// when that session is anchored on this gNB (single RAN mode).
+	RanDataPlanePort2 int `yaml:"ranDataPlanePort2"`
 
 	GnbId   string `yaml:"gnbId" valid:"required"`
 	GnbName string `yaml:"gnbName" valid:"required"`
@@ -30,6 +33,8 @@ type GnbIE struct {
 	Tai    TaiIE    `yaml:"tai" valid:"required"`
 	Snssai SnssaiIE `yaml:"snssai" valid:"required"`
 
+	// StaticNrdc puts the UE's second PDU session on the secondary gNB
+	// (reached through the Xn interface) instead of on this gNB.
 	StaticNrdc bool `yaml:"staticNrdc"`
 
 	XnInterface XnInterfaceIE `yaml:"xnInterface"`

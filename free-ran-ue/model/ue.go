@@ -14,6 +14,9 @@ type UeIE struct {
 
 	RanControlPlanePort int `yaml:"ranControlPlanePort" valid:"required"`
 	RanDataPlanePort    int `yaml:"ranDataPlanePort" valid:"required"`
+	// RanDataPlanePort2 is the master RAN's UDP port for the second PDU
+	// session when NR-DC is disabled (both sessions on the master RAN).
+	RanDataPlanePort2 int `yaml:"ranDataPlanePort2"`
 
 	PlmnId PlmnIdIE `yaml:"plmnId" valid:"required"`
 	Msin   string   `yaml:"msin" valid:"required"`
@@ -28,7 +31,10 @@ type UeIE struct {
 
 	Nrdc NrdcIE `yaml:"nrdc"`
 
-	UeTunnelDevice    string `yaml:"ueTunnelDevice" valid:"required"`
+	UeTunnelDevice string `yaml:"ueTunnelDevice" valid:"required"`
+	// UeTunnelDevice2 is the TUN device of the second PDU session. It is not
+	// read from yaml: cmd derives it from ueTunnelDevice (e.g. ueTun1).
+	UeTunnelDevice2   string `yaml:"-"`
 	IgnoreSetupTunnel bool   `yaml:"ignoreSetupTunnel" valid:"required"`
 }
 

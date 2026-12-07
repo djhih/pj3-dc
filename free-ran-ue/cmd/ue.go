@@ -67,6 +67,12 @@ func ueFunc(cmd *cobra.Command, args []string) {
 	if err := util.ValidateUe(&ueConfig); err != nil {
 		panic(err)
 	}
+	// without NR-DC the second PDU session goes to the master RAN's second port
+	if !ueConfig.Ue.Nrdc.Enable {
+		if err := util.ValidatePort(ueConfig.Ue.RanDataPlanePort2); err != nil {
+			panic(fmt.Errorf("invalid ue ran data plane port 2, %v", err))
+		}
+	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	wg, startStopWg, ues, uesMtx, errChan, semaphore := sync.WaitGroup{}, sync.WaitGroup{}, make([]*ue.Ue, 0, num), sync.Mutex{}, make(chan error, num), util.NewSemaphore(maxConcurrent)
@@ -135,7 +141,10 @@ func ueFunc(cmd *cobra.Command, args []string) {
 	<-sigCh
 }
 
+// updateUeConfig gives the num-th UE its own MSIN and two TUN devices, one per
+// PDU session: UE 0 gets ueTun0/ueTun1, UE 1 gets ueTun2/ueTun3, and so on.
 func updateUeConfig(ueConfig *model.UeConfig, baseMsinInt int, baseUeTunnelDevice string, num, msinLength int) {
 	ueConfig.Ue.Msin = fmt.Sprintf("%0*d", msinLength, baseMsinInt+num)
-	ueConfig.Ue.UeTunnelDevice = fmt.Sprintf("%s%d", baseUeTunnelDevice, num)
+	ueConfig.Ue.UeTunnelDevice = fmt.Sprintf("%s%d", baseUeTunnelDevice, 2*num)
+	ueConfig.Ue.UeTunnelDevice2 = fmt.Sprintf("%s%d", baseUeTunnelDevice, 2*num+1)
 }

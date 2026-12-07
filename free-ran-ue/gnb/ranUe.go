@@ -61,6 +61,50 @@ type RanUe struct {
 
 	nrdcIndicator    bool
 	nrdcIndicatorMtx sync.Mutex
+
+	// pduSession2 is the second PDU session when it is anchored on this gNB.
+	// It stays nil when the second PDU session is served by the secondary gNB.
+	pduSession2 *RanUePduSession2
+}
+
+// RanUePduSession2 is the user plane context of a UE's second PDU session
+// anchored on this gNB (single RAN mode). Its uplink arrives on the gNB's
+// second data plane port, and its downlink GTP-U uses its own DL TEID.
+type RanUePduSession2 struct {
+	ranUe *RanUe
+
+	ulTeid []byte
+	dlTeid []byte
+
+	dataPlaneAddress *net.UDPAddr
+}
+
+func NewRanUePduSession2(ranUe *RanUe, ulTeid, dlTeid []byte) *RanUePduSession2 {
+	return &RanUePduSession2{
+		ranUe:  ranUe,
+		ulTeid: ulTeid,
+		dlTeid: dlTeid,
+	}
+}
+
+func (p *RanUePduSession2) GetRanUe() *RanUe {
+	return p.ranUe
+}
+
+func (p *RanUePduSession2) GetUlTeid() []byte {
+	return p.ulTeid
+}
+
+func (p *RanUePduSession2) GetDlTeid() []byte {
+	return p.dlTeid
+}
+
+func (p *RanUePduSession2) GetDataPlaneAddress() *net.UDPAddr {
+	return p.dataPlaneAddress
+}
+
+func (p *RanUePduSession2) SetDataPlaneAddress(dataPlaneAddress *net.UDPAddr) {
+	p.dataPlaneAddress = dataPlaneAddress
 }
 
 func NewRanUe(n1Conn net.Conn, ranUeNgapIdGenerator *RanUeNgapIdGenerator) *RanUe {
@@ -89,6 +133,9 @@ func NewRanUe(n1Conn net.Conn, ranUeNgapIdGenerator *RanUeNgapIdGenerator) *RanU
 func (r *RanUe) Release(ranUeNgapIdGenerator *RanUeNgapIdGenerator, teidGenerator *TeidGenerator) {
 	ranUeNgapIdGenerator.ReleaseRanUeId(r.ranUeNgapId)
 	teidGenerator.ReleaseTeid(r.dlTeid)
+	if r.pduSession2 != nil {
+		teidGenerator.ReleaseTeid(r.pduSession2.dlTeid)
+	}
 	close(r.pduSessionEstablishmentCompleteChan)
 	close(r.ueContextReleaseCompleteChan)
 	close(r.pduSessionModifyIndicationCompleteChan)
@@ -163,6 +210,14 @@ func (r *RanUe) GetUeContextReleaseCompleteChan() chan struct{} {
 
 func (r *RanUe) GetPduSessionModifyIndicationCompleteChan() chan struct{} {
 	return r.pduSessionModifyIndicationCompleteChan
+}
+
+func (r *RanUe) GetPduSession2() *RanUePduSession2 {
+	return r.pduSession2
+}
+
+func (r *RanUe) SetPduSession2(pduSession2 *RanUePduSession2) {
+	r.pduSession2 = pduSession2
 }
 
 func (r *RanUe) IsNrdcActivated() bool {
